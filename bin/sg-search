@@ -1,0 +1,67 @@
+#!/bin/bash
+# Sourcegraph streaming search wrapper
+# Usage: sg-search "query string"
+# Outputs: JSON lines with file matches (path, line number, line content)
+#
+# Requires: /tmp/sg_cookie.txt with valid Sourcegraph session cookies
+# To refresh: copy Cookie header from Arc DevTools Network tab into /tmp/sg_cookie.txt
+
+set -euo pipefail
+
+COOKIE_FILE="/tmp/sg_cookie.txt"
+SG_HOST="https://sourcegraph.prod.databricks-corp.com"
+
+if [[ ! -f "$COOKIE_FILE" ]]; then
+  echo "ERROR: No cookie file at $COOKIE_FILE" >&2
+  echo "To set up: open Sourcegraph in Arc, DevTools > Network tab, copy the Cookie header value, then:" >&2
+  echo "  pbpaste > $COOKIE_FILE" >&2
+  exit 1
+fi
+
+QUERY="${1:?Usage: sg-search \"query string\"}"
+SG_COOKIE=$(cat "$COOKIE_FILE")
+
+# URL-encode the query
+ENCODED_QUERY=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$QUERY'))" 2>/dev/null || echo "$QUERY")
+
+curl -s \
+  -H "Cookie: $SG_COOKIE" \
+  "${SG_HOST}/.api/search/stream?q=${ENCODED_QUERY}&v=V3&t=literal&display=50" \
+  2>/dev/null | python3 -c "
+import sys, json
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line.startswith('data: '):
+        continue
+    try:
+        data = json.loads(line[6:])
+    except (json.JSONDecodeError, IndexError):
+        continue
+
+    # Handle match arrays
+    if isinstance(data, list):
+        for m in data:
+            mtype = m.get('type', '')
+            if mtype == 'content':
+                repo = m.get('repository', '')
+                path = m.get('path', '')
+                for lm in m.get('lineMatches', []):
+                    ln = lm.get('lineNumber', 0)
+                    text = lm.get('line', '').rstrip()
+                    print(json.dumps({'repo': repo, 'path': path, 'line': ln, 'text': text}))
+            elif mtype == 'symbol':
+                repo = m.get('repository', '')
+                path = m.get('path', '')
+                for s in m.get('symbols', []):
+                    print(json.dumps({'repo': repo, 'path': path, 'symbol': s.get('name', ''), 'kind': s.get('kind', ''), 'line': s.get('line', 0)}))
+            elif mtype == 'repo':
+                print(json.dumps({'type': 'repo', 'repo': m.get('repository', ''), 'description': m.get('description', '')}))
+
+    # Handle progress/summary objects
+    elif isinstance(data, dict):
+        if 'matchCount' in data and data.get('done'):
+            print(json.dumps({'type': 'summary', 'matchCount': data['matchCount'], 'durationMs': data.get('durationMs', 0), 'repositoriesCount': data.get('repositoriesCount', 0)}), file=sys.stderr)
+        if 'title' in data and 'description' in data:
+            print(json.dumps({'type': 'alert', 'title': data['title'], 'description': data['description']}), file=sys.stderr)
+"

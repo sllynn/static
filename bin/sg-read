@@ -1,0 +1,85 @@
+#!/bin/bash
+# Read a file from Sourcegraph via GraphQL
+# Usage: sg-read <repo> <filepath> [start_line] [end_line]
+# Examples:
+#   sg-read databricks-eng/universe common/logging/src/main/scala/com/databricks/logging/ConsoleLogging.scala
+#   sg-read databricks-eng/runtime sql/core/src/main/scala/org/apache/spark/sql/SparkSession.scala 1 50
+#
+# Requires: /tmp/sg_cookie.txt with valid Sourcegraph session cookies
+
+set -euo pipefail
+
+COOKIE_FILE="/tmp/sg_cookie.txt"
+SG_HOST="https://sourcegraph.prod.databricks-corp.com"
+
+if [[ ! -f "$COOKIE_FILE" ]]; then
+  echo "ERROR: No cookie file at $COOKIE_FILE" >&2
+  echo "To set up: open Sourcegraph in Arc, DevTools > Network tab, copy the Cookie header value, then:" >&2
+  echo "  pbpaste > $COOKIE_FILE" >&2
+  exit 1
+fi
+
+REPO="${1:?Usage: sg-read <repo> <filepath> [start_line] [end_line]}"
+FILEPATH="${2:?Usage: sg-read <repo> <filepath> [start_line] [end_line]}"
+START_LINE="${3:-}"
+END_LINE="${4:-}"
+
+SG_COOKIE=$(cat "$COOKIE_FILE")
+
+# Escape double quotes in filepath for JSON
+FILEPATH_ESCAPED=$(echo "$FILEPATH" | sed 's/"/\\"/g')
+REPO_ESCAPED=$(echo "$REPO" | sed 's/"/\\"/g')
+
+GRAPHQL_QUERY='{"query":"query { repository(name: \"'"$REPO_ESCAPED"'\") { commit(rev: \"HEAD\") { file(path: \"'"$FILEPATH_ESCAPED"'\") { content } } } }"}'
+
+RESPONSE=$(curl -s \
+  -H "Cookie: $SG_COOKIE" \
+  -H "Origin: $SG_HOST" \
+  -H "Content-Type: application/json" \
+  -X POST \
+  "${SG_HOST}/.api/graphql" \
+  -d "$GRAPHQL_QUERY" 2>/dev/null)
+
+# Check for errors
+if echo "$RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); assert d.get('data',{}).get('repository',{}).get('commit',{}).get('file') is not None" 2>/dev/null; then
+  # Extract and display content with line numbers
+  echo "$RESPONSE" | python3 -c "
+import sys, json
+
+data = json.load(sys.stdin)
+content = data['data']['repository']['commit']['file']['content']
+lines = content.split('\n')
+
+start = int('${START_LINE}') if '${START_LINE}' else 1
+end = int('${END_LINE}') if '${END_LINE}' else len(lines)
+
+start = max(1, start)
+end = min(len(lines), end)
+
+for i in range(start - 1, end):
+    print(f'{i + 1:6d}\t{lines[i]}')
+"
+else
+  echo "ERROR: Could not read file '$FILEPATH' from repo '$REPO'" >&2
+  echo "$RESPONSE" | python3 -c "
+import sys, json
+try:
+    d = json.load(sys.stdin)
+    errors = d.get('errors', [])
+    for e in errors:
+        print(f\"  {e.get('message', 'Unknown error')}\", file=sys.stderr)
+    if not errors:
+        repo = d.get('data', {}).get('repository')
+        if repo is None:
+            print('  Repository not found', file=sys.stderr)
+        else:
+            commit = repo.get('commit')
+            if commit is None:
+                print('  Could not resolve HEAD revision', file=sys.stderr)
+            else:
+                print('  File not found at given path', file=sys.stderr)
+except:
+    print('  Failed to parse response', file=sys.stderr)
+" 2>/dev/null
+  exit 1
+fi

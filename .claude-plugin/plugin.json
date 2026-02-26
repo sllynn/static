@@ -1,0 +1,9 @@
+{
+  "name": "sourcegraph-explorer",
+  "description": "Search and explore Databricks source code (universe + runtime) via Sourcegraph without cloning repos locally",
+  "version": "1.0.0",
+  "author": {
+    "name": "Stuart Lynn"
+  },
+  "skills": "./skills/"
+}

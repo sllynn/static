@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""
+Extract Sourcegraph session cookies from Arc, Chrome, or Safari.
+Writes a cookie header string to /tmp/sg_cookie.txt for use by sg-search and sg-read.
+
+Usage:
+    sg-cookie-refresh            # Auto-detect browser
+    sg-cookie-refresh arc        # Force Arc
+    sg-cookie-refresh chrome     # Force Chrome
+    sg-cookie-refresh safari     # Force Safari
+
+On first run, macOS may prompt for Keychain access — click "Allow" or "Always Allow".
+"""
+
+import hashlib
+import os
+import shutil
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone, timedelta
+
+COOKIE_FILE = "/tmp/sg_cookie.txt"
+SG_DOMAIN = "sourcegraph.prod.databricks-corp.com"
+
+# Browser configurations: (name, cookie_db_base_path, keychain_entry, profiles)
+CHROMIUM_BROWSERS = [
+    (
+        "arc",
+        os.path.expanduser("~/Library/Application Support/Arc/User Data"),
+        "Arc Safe Storage",
+        ["Default", "Profile 1", "Profile 2", "Profile 3"],
+    ),
+    (
+        "chrome",
+        os.path.expanduser("~/Library/Application Support/Google/Chrome"),
+        "Chrome Safe Storage",
+        ["Default", "Profile 1", "Profile 2", "Profile 3"],
+    ),
+]
+
+SAFARI_COOKIE_PATHS = [
+    os.path.expanduser("~/Library/Cookies/Cookies.binarycookies"),
+    os.path.expanduser(
+        "~/Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies"
+    ),
+]
+
+
+# ---------------------------------------------------------------------------
+# Chromium (Arc / Chrome) cookie extraction
+# ---------------------------------------------------------------------------
+
+
+def find_chromium_db(base_path, profiles):
+    """Find a Chromium browser's Cookies database."""
+    for profile in profiles:
+        path = os.path.join(base_path, profile, "Cookies")
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def get_chromium_key(keychain_entry):
+    """Derive AES key from a Chromium browser's Keychain password."""
+    try:
+        password = subprocess.check_output(
+            ["security", "find-generic-password", "-w", "-s", keychain_entry],
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except subprocess.CalledProcessError:
+        return None
+    return hashlib.pbkdf2_hmac("sha1", password, b"saltysalt", 1003, dklen=16)
+
+
+def decrypt_chromium_value(encrypted_value, key):
+    """Decrypt a Chromium v10 encrypted cookie value.
+
+    The decrypted output includes a binary header before the actual cookie
+    value — we strip this by finding where the printable content begins.
+    """
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    if len(encrypted_value) <= 3:
+        return ""
+
+    version = encrypted_value[:3]
+    if version != b"v10":
+        try:
+            return encrypted_value.decode("utf-8")
+        except UnicodeDecodeError:
+            return ""
+
+    data = encrypted_value[3:]
+    if not data:
+        return ""
+
+    iv = b" " * 16
+    cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
+    decryptor = cipher.decryptor()
+    decrypted = decryptor.update(data) + decryptor.finalize()
+
+    # PKCS7 unpad
+    if decrypted:
+        padding_len = decrypted[-1]
+        if 0 < padding_len <= 16:
+            decrypted = decrypted[:-padding_len]
+
+    # Strip the Chromium internal header (non-printable bytes before the value).
+    for i in range(len(decrypted)):
+        tail = decrypted[i:]
+        try:
+            text = tail.decode("utf-8")
+            if text.isprintable() or all(
+                c.isprintable() or c in "\t\n\r" for c in text
+            ):
+                return text
+        except UnicodeDecodeError:
+            continue
+
+    return decrypted.decode("utf-8", errors="replace")
+
+
+def extract_chromium_cookies(db_path, key):
+    """Extract Sourcegraph cookies from a Chromium SQLite database."""
+    tmp_db = os.path.join(tempfile.gettempdir(), "browser_cookies_copy.db")
+    shutil.copy2(db_path, tmp_db)
+    for ext in ["-wal", "-shm"]:
+        src = db_path + ext
+        if os.path.exists(src):
+            shutil.copy2(src, tmp_db + ext)
+
+    conn = sqlite3.connect(tmp_db)
+    try:
+        cursor = conn.execute(
+            "SELECT name, encrypted_value, value FROM cookies WHERE host_key LIKE ? ORDER BY name",
+            (f"%{SG_DOMAIN}%",),
+        )
+        cookies = []
+        for name, encrypted_value, plain_value in cursor:
+            if plain_value:
+                value = plain_value
+            elif encrypted_value:
+                value = decrypt_chromium_value(encrypted_value, key)
+            else:
+                continue
+            if value:
+                cookies.append((name, value))
+        return cookies
+    finally:
+        conn.close()
+        for f in [tmp_db, tmp_db + "-wal", tmp_db + "-shm"]:
+            if os.path.exists(f):
+                os.remove(f)
+
+
+# ---------------------------------------------------------------------------
+# Safari cookie extraction
+# ---------------------------------------------------------------------------
+
+# Safari's Cookies.binarycookies format:
+#   Header: "cook" magic (4 bytes) + num_pages (4 bytes big-endian)
+#   Page sizes: num_pages x 4 bytes big-endian
+#   Pages: each page contains cookies
+#   Each page: header (4 bytes) + num_cookies (4 bytes LE) + cookie offsets + cookie records
+
+# Chromium epoch: Jan 1, 1601. Safari/macOS epoch: Jan 1, 2001.
+SAFARI_EPOCH = datetime(2001, 1, 1, tzinfo=timezone.utc)
+
+
+def parse_safari_cookies(filepath):
+    """Parse Safari's Cookies.binarycookies file and extract Sourcegraph cookies."""
+    with open(filepath, "rb") as f:
+        data = f.read()
+
+    if data[:4] != b"cook":
+        print(f"ERROR: Not a valid binarycookies file: {filepath}", file=sys.stderr)
+        return []
+
+    num_pages = struct.unpack(">I", data[4:8])[0]
+    page_sizes = []
+    offset = 8
+    for _ in range(num_pages):
+        page_sizes.append(struct.unpack(">I", data[offset : offset + 4])[0])
+        offset += 4
+
+    cookies = []
+    for page_size in page_sizes:
+        page_data = data[offset : offset + page_size]
+        offset += page_size
+
+        if len(page_data) < 8:
+            continue
+
+        num_cookies = struct.unpack("<I", page_data[4:8])[0]
+        cookie_offsets = []
+        pos = 8
+        for _ in range(num_cookies):
+            if pos + 4 > len(page_data):
+                break
+            cookie_offsets.append(struct.unpack("<I", page_data[pos : pos + 4])[0])
+            pos += 4
+
+        for co in cookie_offsets:
+            cookie = _parse_safari_cookie(page_data, co)
+            if cookie and SG_DOMAIN in cookie.get("domain", ""):
+                name = cookie.get("name", "")
+                value = cookie.get("value", "")
+                if name and value:
+                    cookies.append((name, value))
+
+    return cookies
+
+
+def _parse_safari_cookie(page_data, offset):
+    """Parse a single cookie record from a Safari binarycookies page."""
+    if offset + 44 > len(page_data):
+        return None
+
+    try:
+        size = struct.unpack("<I", page_data[offset : offset + 4])[0]
+        flags = struct.unpack("<I", page_data[offset + 4 : offset + 8])[0]
+        url_offset = struct.unpack("<I", page_data[offset + 16 : offset + 20])[0]
+        name_offset = struct.unpack("<I", page_data[offset + 20 : offset + 24])[0]
+        path_offset = struct.unpack("<I", page_data[offset + 24 : offset + 28])[0]
+        value_offset = struct.unpack("<I", page_data[offset + 28 : offset + 32])[0]
+
+        def read_str(off):
+            start = offset + off
+            end = page_data.index(b"\x00", start)
+            return page_data[start:end].decode("utf-8", errors="replace")
+
+        return {
+            "domain": read_str(url_offset),
+            "name": read_str(name_offset),
+            "path": read_str(path_offset),
+            "value": read_str(value_offset),
+        }
+    except (struct.error, ValueError, IndexError):
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Browser detection and main logic
+# ---------------------------------------------------------------------------
+
+
+def detect_and_extract(browser_hint=None):
+    """Detect available browser and extract cookies. Returns (browser_name, cookies)."""
+
+    # If a specific browser was requested, only try that one
+    if browser_hint:
+        browser_hint = browser_hint.lower()
+
+        if browser_hint == "safari":
+            for path in SAFARI_COOKIE_PATHS:
+                if os.path.exists(path):
+                    return "Safari", parse_safari_cookies(path)
+            print("ERROR: Safari cookie file not found.", file=sys.stderr)
+            print(
+                "Safari may restrict cookie access on newer macOS versions.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        for name, base, keychain, profiles in CHROMIUM_BROWSERS:
+            if name == browser_hint:
+                db = find_chromium_db(base, profiles)
+                if not db:
+                    print(f"ERROR: {name.title()} cookie database not found.", file=sys.stderr)
+                    sys.exit(1)
+                key = get_chromium_key(keychain)
+                if not key:
+                    print(
+                        f"ERROR: Could not read '{keychain}' from Keychain.",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                return name.title(), extract_chromium_cookies(db, key)
+
+        print(f"ERROR: Unknown browser '{browser_hint}'.", file=sys.stderr)
+        print("Supported: arc, chrome, safari", file=sys.stderr)
+        sys.exit(1)
+
+    # Auto-detect: try each browser in order
+    for name, base, keychain, profiles in CHROMIUM_BROWSERS:
+        db = find_chromium_db(base, profiles)
+        if db:
+            key = get_chromium_key(keychain)
+            if key:
+                cookies = extract_chromium_cookies(db, key)
+                if cookies:
+                    return name.title(), cookies
+
+    for path in SAFARI_COOKIE_PATHS:
+        if os.path.exists(path):
+            cookies = parse_safari_cookies(path)
+            if cookies:
+                return "Safari", cookies
+
+    return None, []
+
+
+def validate_cookies(cookie_string):
+    """Check if the cookies authenticate against Sourcegraph."""
+    try:
+        result = subprocess.run(
+            [
+                "curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
+                "-H", f"Cookie: {cookie_string}",
+                f"https://{SG_DOMAIN}/.api/search/stream?q=type:repo+count:1&v=V3&t=literal&display=1",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return result.stdout.strip()
+    except Exception:
+        return "000"
+
+
+def main():
+    browser_hint = sys.argv[1] if len(sys.argv) > 1 else None
+
+    if browser_hint in ("-h", "--help"):
+        print(__doc__.strip())
+        sys.exit(0)
+
+    browser_name, cookies = detect_and_extract(browser_hint)
+
+    if not cookies:
+        if browser_name:
+            print(f"ERROR: No Sourcegraph cookies found in {browser_name}.", file=sys.stderr)
+            print(f"Make sure you're logged into Sourcegraph in {browser_name}.", file=sys.stderr)
+        else:
+            print("ERROR: No Sourcegraph cookies found in any browser.", file=sys.stderr)
+            print("Make sure you're logged into Sourcegraph.", file=sys.stderr)
+            print("Supported browsers: Arc, Chrome, Safari", file=sys.stderr)
+        sys.exit(1)
+
+    cookie_string = "; ".join(f"{n}={v}" for n, v in cookies)
+
+    with open(COOKIE_FILE, "w") as f:
+        f.write(cookie_string)
+
+    print(f"Extracted {len(cookies)} cookies from {browser_name} → {COOKIE_FILE}")
+    for name, _ in cookies:
+        print(f"  {name}")
+
+    print("\nValidating...")
+    status = validate_cookies(cookie_string)
+    if status == "200":
+        print(f"OK — authenticated to Sourcegraph via {browser_name}.")
+    elif status == "302":
+        print(
+            f"EXPIRED — session in {browser_name} has expired. Log into Sourcegraph and retry.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    else:
+        print(f"WARNING — HTTP {status}. Cookie may not be valid.", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
